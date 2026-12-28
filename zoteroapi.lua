@@ -148,46 +148,46 @@ CREATE TABLE IF NOT EXISTS creatorItems (
 local ZOTERO_DB_INIT_ITEMTYPES = [[
 INSERT INTO itemTypes(itemTypeID,typeName)
 VALUES
-(1,"annotation"          ),
-(2,"artwork"             ),
-(3,"attachment"          ),
-(4,"audioRecording"      ),
-(5,"bill"                ),
-(6,"blogPost"            ),
-(7,"book"                ),
-(8,"bookSection"         ),
-(9,"case"                ),
-(10,"computerProgram"    ),
-(11,"conferencePaper"    ),
-(12,"dictionaryEntry"    ),
-(13,"document"           ),
-(14,"email"              ),
-(15,"encyclopediaArticle"),
-(16,"film"               ),
-(17,"forumPost"          ),
-(18,"hearing"            ),
-(19,"instantMessage"     ),
-(20,"interview"          ),
-(21,"journalArticle"     ),
-(22,"letter"             ),
-(23,"magazineArticle"    ),
-(24,"manuscript"         ),
-(25,"map"                ),
-(26,"newspaperArticle"   ),
-(27,"note"               ),
-(28,"patent"             ),
-(29,"podcast"            ),
-(30,"preprint"           ),
-(31,"presentation"       ),
-(32,"radioBroadcast"     ),
-(33,"report"             ),
-(34,"statute"            ),
-(35,"thesis"             ),
-(36,"tvBroadcast"        ),
-(37,"videoRecording"     ),
-(38,"webpage"            ),
-(39,"dataset"            ),
-(40,"standard"           );
+(1,'annotation'          ),
+(2,'artwork'             ),
+(3,'attachment'          ),
+(4,'audioRecording'      ),
+(5,'bill'                ),
+(6,'blogPost'            ),
+(7,'book'                ),
+(8,'bookSection'         ),
+(9,'case'                ),
+(10,'computerProgram'    ),
+(11,'conferencePaper'    ),
+(12,'dictionaryEntry'    ),
+(13,'document'           ),
+(14,'email'              ),
+(15,'encyclopediaArticle'),
+(16,'film'               ),
+(17,'forumPost'          ),
+(18,'hearing'            ),
+(19,'instantMessage'     ),
+(20,'interview'          ),
+(21,'journalArticle'     ),
+(22,'letter'             ),
+(23,'magazineArticle'    ),
+(24,'manuscript'         ),
+(25,'map'                ),
+(26,'newspaperArticle'   ),
+(27,'note'               ),
+(28,'patent'             ),
+(29,'podcast'            ),
+(30,'preprint'           ),
+(31,'presentation'       ),
+(32,'radioBroadcast'     ),
+(33,'report'             ),
+(34,'statute'            ),
+(35,'thesis'             ),
+(36,'tvBroadcast'        ),
+(37,'videoRecording'     ),
+(38,'webpage'            ),
+(39,'dataset'            ),
+(40,'standard'           );
 ]]
 
 -- TODO: Check if this makes sense to remove
@@ -413,7 +413,8 @@ local ZOTERO_GET_ITEM_ANNOTATIONS_INFO = [[
 SELECT
 	key,
 	version,
-	syncedVersion
+	syncedVersion,
+	key IN (SELECT key FROM annotationsOnDevice)
 FROM
 	itemAnnotations INNER JOIN items ON itemAnnotations.itemID = items.itemID
 WHERE
@@ -547,6 +548,10 @@ SELECT
 FROM (itemAttachments INNER JOIN itemData ON itemData.itemID = itemAttachments.itemID) INNER JOIN items ON itemData.itemID = items.itemID
 WHERE itemAttachments.syncedVersion > 0;
 ]]
+
+-- Keys of the annotations that are, or were, in a sidecar file on this device.
+-- Only these can have been erased here. Any other one missing from a sidecar was never shown yet.
+local ZOTERO_CREATE_ANNOTATIONS_ON_DEVICE = [[ CREATE TABLE annotationsOnDevice (key TEXT PRIMARY KEY); ]]
 
 local ZOTERO_GET_VERSION = [[ SELECT version FROM attachment_versions WHERE key = ?; ]]
 local ZOTERO_SET_VERSION = [[
@@ -705,8 +710,38 @@ function API.openDB()
 			API.getUserLibraryVersion()
 			logger.info("Zotero: Local db version: " .. API.libVersion .. "; db schema version " .. dbVersion)
 		end
+		if API.db:rowexec("SELECT COUNT(*) FROM sqlite_master WHERE name = 'annotationsOnDevice'") == 0 then
+			API.createAnnotationsOnDevice()
+		end
         return API.db
     end
+end
+
+-- Start tracking with the annotations that existing sidecar files already have
+function API.createAnnotationsOnDevice()
+    local db = API.openDB()
+    db:exec("BEGIN")
+    db:exec(ZOTERO_CREATE_ANNOTATIONS_ON_DEVICE)
+    local stmt = db:prepare(ZOTERO_GET_LOCAL_ATTACHMENT)
+    local files, item_count = stmt:resultset()
+    stmt:close()
+    for i = 1, item_count or 0 do
+        local _, file_path = API.getDirAndPath(JSON.decode(files[2][i]))
+        if DocSettings:findSidecarFile(file_path) then
+            API.rememberAnnotations(DocSettings:open(file_path):readSetting("annotations", {}))
+        end
+    end
+    db:exec("COMMIT")
+end
+
+function API.rememberAnnotations(annotations)
+    local stmt = API.openDB():prepare("INSERT OR IGNORE INTO annotationsOnDevice(key) VALUES(?);")
+    for _, annotation in ipairs(annotations) do
+        if annotation.zoteroKey then
+            stmt:reset():bind(annotation.zoteroKey):step()
+        end
+    end
+    stmt:close()
 end
 
 -- TODO: call this at appropriate time
@@ -938,9 +973,9 @@ function API.checkZoteroKey(page_url, headers)
             local uID = db:rowexec(sql)
             if uID == 0 then
                 -- userID has not been set yet. Should only happed for first ever sync...
-                sql = ('UPDATE libraries SET userID=%i, name="%s", editable=%i WHERE libraryID=1;'):format(
+                sql = ([[UPDATE libraries SET userID=%i, name='%s', editable=%i WHERE libraryID=1;]]):format(
                     result.userID,
-                    result.username,
+                    (result.username:gsub("'", "''")),
                     0
                 )
                 db:rowexec(sql)
@@ -1466,7 +1501,8 @@ function API.syncAllItems(progress_callback)
     if since > 0 then
         -- try to sync back first, so that any changes will be recorded when we update the db later on
         if API.access.user.write and API.access.user.notes then
-            local upload_fails, delete_fails = API.syncAnnotations()
+            local upload_fails, delete_fails, upload_error = API.syncAnnotations()
+            sync_stats.annotation_upload_error = upload_error
             sync_stats.annotation_upload_fails = upload_fails or 0
             sync_stats.annotation_delete_fails = delete_fails or 0
         else
@@ -1507,7 +1543,8 @@ function API.syncAllItems(progress_callback)
         table.insert(parts, string.format("\n%d total error(s):", total_errors))
 
         if sync_stats.annotation_upload_fails > 0 then
-            table.insert(parts, string.format("- %d annotation upload failure(s)", sync_stats.annotation_upload_fails))
+            table.insert(parts, string.format("- %d annotation upload failure(s): %s", sync_stats.annotation_upload_fails,
+                sync_stats.annotation_upload_error or "unknown error"))
         end
         if sync_stats.annotation_delete_fails > 0 then
             table.insert(parts, string.format("- %d annotation deletion failure(s)", sync_stats.annotation_delete_fails))
@@ -2181,6 +2218,7 @@ function API.syncAnnotations(progress_callback)
     -- Track total errors across all files
     local total_upload_fails = 0
     local total_delete_fails = 0
+    local upload_error
 
     if item_count then
         local defaultColor = API.settings:readSetting("annotation_default_color")
@@ -2214,6 +2252,7 @@ function API.syncAnnotations(progress_callback)
                         db_annotations[row[1]] = {
                             version = tonumber(row[2]),
                             syncedVersion = tonumber(row[3]),
+                            onDevice = tonumber(row[4]) == 1,
                         }
                         row = stmt_get_annotations:step(row)
                     end
@@ -2227,10 +2266,12 @@ function API.syncAnnotations(progress_callback)
                         end
                     end
 
-                    -- Find deletions (annotations in DB but not in SDR)
+                    -- Find deletions (annotations that were in the SDR before, but no longer are).
+                    -- Without zoteroLibVersion the SDR was reset, so nothing was erased by hand.
+                    local sdr_is_reset = doc_settings:hasNot("zoteroLibVersion")
                     local deleted_items = {} -- Array of {key, version} tables
                     for db_key, ann_info in pairs(db_annotations) do
-                        if not sdr_keys[db_key] then
+                        if ann_info.onDevice and not sdr_keys[db_key] and not sdr_is_reset then
                             table.insert(deleted_items, { key = db_key, version = ann_info.version })
                             logger.info(
                                 "Zotero: Detected deleted annotation: "
@@ -2276,10 +2317,12 @@ function API.syncAnnotations(progress_callback)
                     if #sdr_annotations > 0 then
                         -- Check if new annotations need to be created/send to Zotero
                         fails, e = Annotations.createAnnotations(file_path, key, API.createItems)
+                        API.rememberAnnotations(DocSettings:open(file_path):readSetting("annotations", {}))
                     end
                     
                     -- Accumulate errors
                     total_upload_fails = total_upload_fails + fails
+                    upload_error = e or upload_error
                     total_delete_fails = total_delete_fails + delete_fails
 
                     -- Only update last sync if both operations succeeded
@@ -2304,7 +2347,7 @@ function API.syncAnnotations(progress_callback)
     end
 
     -- Return error counts
-    return total_upload_fails, total_delete_fails
+    return total_upload_fails, total_delete_fails, upload_error
 end
 
 -- Create a whole range of items.
@@ -2324,7 +2367,8 @@ function API.createItems(items)
     if e ~= nil then
         return created_items, e
     end
-    local headers = API.zoteroHeader
+    -- New items can't conflict with changes made elsewhere, so don't send If-Unmodified-Since-Version.
+    local headers = API.getHeaders(API.zoteroHeader["zotero-api-key"])
     local create_url = API.userLibraryURL .. "/items"
 
     local fails = {}
@@ -2332,15 +2376,14 @@ function API.createItems(items)
         local request_items = {}
         local start_item = (request_no - 1) * API_MAX_ITEMS_PER_REQUEST
         local end_item = math.min(start_item + API_MAX_ITEMS_PER_REQUEST, total_items)
-        for i = start_item, end_item do
+        for i = start_item + 1, end_item do
             table.insert(request_items, items[i])
         end
 
         local request_json = JSON.encode(request_items)
-        headers["If-Unmodified-Since-Version"] = API.getUserLibraryVersion()
         local response = {}
         logger.dbg(("Zotero: POST request to %s, body:\n%s"):format(create_url, request_json))
-        local r, c, response_headers = https.request({
+        local r, c = https.request({
             method = "POST",
             url = create_url,
             headers = headers,
@@ -2358,12 +2401,6 @@ function API.createItems(items)
             return created_items, "Error: failed to parse JSON in response to annotation creation request"
         end
 
-        -- The next write must use the version assigned by this one. Keep it in
-        -- memory until the library sync updates the database version.
-        local new_library_version = response_headers and tonumber(response_headers["last-modified-version"])
-        if new_library_version then
-            API.libVersion = new_library_version
-        end
         --print(JSON.encode(result))
         for k, v in pairs(result["successful"]) do
             local index = start_item + tonumber(k) + 1
@@ -2383,8 +2420,9 @@ function API.createItems(items)
     end
     if #fails > 0 then
         logger.info("Zotero: Zotero failed to create some items: ", JSON.encode(fails))
+        return created_items, "Error: " .. tostring(fails[1].message)
     end
-    return created_items, fails
+    return created_items
 end
 
 -- Delete multiple items from Zotero
@@ -2401,7 +2439,7 @@ function API.deleteItems(item_keys)
         return #item_keys, {}
     end
 
-    local headers = API.zoteroHeader
+    local headers = API.getHeaders(API.zoteroHeader["zotero-api-key"])
     local failed_count = 0
     local successful_deletes = {}
 
@@ -2436,7 +2474,7 @@ function API.deleteItems(item_keys)
 
         logger.dbg("Zotero: DELETE headers are " .. headers_str)
         logger.dbg("Zotero: DELETE request to " .. delete_url)
-        local r, c, response_headers = https.request({
+        local r, c = https.request({
             method = "DELETE",
             url = delete_url,
             headers = headers,
@@ -2446,11 +2484,6 @@ function API.deleteItems(item_keys)
             -- Success - item deleted
             logger.info("Zotero: Successfully deleted item " .. key)
             table.insert(successful_deletes, key)
-            -- Update library version from response
-            local new_library_version = response_headers["last-modified-version"]
-            if new_library_version ~= nil then
-                API.setUserLibraryVersion(new_library_version)
-            end
         elseif c == 404 then
             -- Item not found - consider it already deleted
             logger.info("Zotero: Item " .. key .. " not found on server (already deleted?)")
@@ -2854,6 +2887,7 @@ function API.attachItemAnnotations(item, annotation_callback)
 
         -- Write to sdr file
         docSettings:saveSetting("annotations", koreaderAnnotations)
+        API.rememberAnnotations(koreaderAnnotations)
         -- Save BBOX dimensions per page for future use
         logger.info("Zotero: Saving BBOX dimensions for " .. table.getn(page_dimensions) .. " pages")
         docSettings:saveSetting("page_bboxes", page_dimensions)
