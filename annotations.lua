@@ -577,7 +577,7 @@ function Annotations.createAnnotations(file_path, key, creation_callback)
         logger.info("Annotations.createAnnotations: Successfully created " .. cnt .. " annotations")
     end
 
-    return #z_annotations - cnt, nil
+    return #z_annotations - cnt, e
 end
 
 -- Set debug level for this API

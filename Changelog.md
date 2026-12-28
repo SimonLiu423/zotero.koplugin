@@ -1,5 +1,13 @@
 # Change Log
 
+## Unreleased
+### Fixed
+- Annotations are uploaded even if the library changed elsewhere since the last sync
+- Annotations made elsewhere are no longer deleted from Zotero when they were not shown on the device yet
+- More than 50 new annotations in one file are uploaded once each
+- The sync message shows why an upload failed
+- Setting up a new database works with the SQLite version in KOReader 2026.07
+
 ## [JA-JD 1.2 RC1] - 2026-05-03
 ### Added
 - Added `Authors` folder to Zotero browser, listing all creators in the Zotero database
