@@ -1470,13 +1470,35 @@ function API.fetchMyPublications(since, progress_callback)
 	--]]
 end
 
+-- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
+function API.getOpenBookError()
+    local reader = require("apps/reader/readerui").instance
+    local file = reader and reader.document and reader.document.file
+    if not file then
+        return nil
+    end
+    file = BaseUtil.realpath(file) or file
+    local storage = (BaseUtil.realpath(API.storage_dir) or API.storage_dir) .. "/"
+    if file:sub(1, #storage) == storage then
+        return _("A Zotero book is open. Please close it first, then sync again.")
+    end
+end
+
 -- Sync local db with zotero server
 -- This includes:
 -- 1. uploading local annotations
 -- 2. downloading collections and organising them into local database structure
 -- 3. same for items
 -- 4. downloading attachments for marked collections
-function API.syncAllItems(progress_callback)
+function API.syncAllItems(progress_callback, resync)
+    local open_book_error = API.getOpenBookError()
+    if open_book_error then
+        return open_book_error
+    end
+    if resync then
+        API.resetSyncState()
+    end
+
     local callback = progress_callback or function() end
 
     -- Error tracking structure for sync summary
@@ -1523,7 +1545,9 @@ function API.syncAllItems(progress_callback)
 
     API.setUserLibraryVersion(r)
 
-    local download_fails, failed_downloads = API.batchDownload(callback)
+    local download_fails, failed_downloads
+    download_fails, failed_downloads, open_book_error = API.batchDownload(callback)
+    err = err or open_book_error
     sync_stats.file_download_fails = download_fails or 0
     sync_stats.failed_downloads = failed_downloads or {}
 
@@ -2014,6 +2038,11 @@ function API.batchDownload(progress_callback)
         local download_key = result[1][i]
         local filename = result[2][i]
         progress_callback(string.format(_("Downloading attachment %i/%i"), i, item_count))
+        -- The callback gives the user time to open a book.
+        local open_book_error = API.getOpenBookError()
+        if open_book_error then
+            return download_fails, failed_downloads, open_book_error
+        end
         local path, e = API.downloadAndGetPath(download_key, nil)
 
         if e ~= nil then
@@ -2235,7 +2264,8 @@ function API.syncAnnotations(progress_callback)
             local file_path = API.storage_dir .. "/" .. key .. "/" .. filename
             -- Check time of last modification
             local sidecarFile = DocSettings:findSidecarFile(file_path, no_legacy)
-            if sidecarFile then -- only can have local annotations if sidecar file exists...
+            local is_pdf = item_data.data and item_data.data.contentType == SUPPORTED_MEDIA_TYPES[1]
+            if sidecarFile and is_pdf then -- only can have local annotations if sidecar file exists...
                 local file_ts = lfs.attributes(sidecarFile, "modification")
                 --print(file_ts, db_ts, file_ts > db_ts)
                 -- Compare to last sync recorded in db

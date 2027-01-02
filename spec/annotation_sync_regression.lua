@@ -66,6 +66,8 @@ Annotations.getPageDimensions = function()
     return { { width = 600, height = 800, bbox_x0 = 0, bbox_y0 = 0, bbox_x1 = 600, bbox_y1 = 800, bbox_width = 600, bbox_height = 800 } }
 end
 local API = require("zoteroapi")
+local ReaderUI = {}
+package.loaded["apps/reader/readerui"] = ReaderUI
 
 local dir = "/tmp/zotero-test"
 os.execute("rm -rf " .. dir .. " && mkdir -p " .. dir .. "/storage/PAPER")
@@ -74,24 +76,26 @@ io.open(pdf, "w"):close()
 API.init(dir)
 API.settings:saveSetting("user_id", "1")
 API.settings:saveSetting("api_key", "test")
+local batchDownload = API.batchDownload
 API.batchDownload = function() return 0, {} end
 
 local function sync() return API.syncAllItems() end
 local function openPaper() API.attachItemAnnotations(API.getItem("PAPER")) end
-local function edit(change)
-    local doc = DocSettings:open(pdf)
+local function edit(change, file)
+    file = file or pdf
+    local doc = DocSettings:open(file)
     local annotations = doc:readSetting("annotations", {})
     change(annotations)
     doc:flush()
     -- Sync only looks at papers changed after the last sync, with a resolution of one second.
-    os.execute(("touch -d '+5 seconds' '%s'"):format(DocSettings:findSidecarFile(pdf)))
+    os.execute(("touch -d '+5 seconds' '%s'"):format(DocSettings:findSidecarFile(file)))
 end
 local function highlight(text)
     return { drawer = "lighten", color = "yellow", text = text, datetime = "2026-10-11 15:00:00", page = 1, pageno = 1,
         pos0 = { x = 10, y = 20, page = 1 }, pos1 = { x = 40, y = 25, page = 1 }, pboxes = { { x = 10, y = 20, w = 30, h = 5 } } }
 end
-local function fromComputer(key)
-    server.put(key, { itemType = "annotation", annotationType = "highlight", parentItem = "PAPER", annotationText = key,
+local function fromComputer(key, parent)
+    server.put(key, { itemType = "annotation", annotationType = "highlight", parentItem = parent or "PAPER", annotationText = key,
         annotationColor = "#ffd400", annotationPageLabel = "1", annotationSortIndex = "00000|000000|00000",
         annotationPosition = '{"pageIndex":0,"rects":[[10,10,20,20]]}', dateModified = "2026-10-11T07:00:00Z", tags = {} })
 end
@@ -169,5 +173,52 @@ os.remove(sidecar .. ".old")
 edit(function(a) table.insert(a, highlight("after reset")) end)
 sync()
 check("resetting a paper deletes nothing", onServer("OLDCOMP1") == 1 and onServer("many 1") == 1)
+
+local cwd = require("libs/libkoreader-lfs").currentdir()
+local relative_dir = cwd:gsub("[^/]+", ".."):sub(2) .. dir
+edit(function(a) table.insert(a, highlight("open book")) end)
+for _, case in ipairs({ { dir, pdf }, { dir, relative_dir .. "/storage/PAPER/paper.pdf" }, { relative_dir, pdf } }) do
+    API.storage_dir = case[1] .. "/storage"
+    ReaderUI.instance = { document = { file = case[2] } }
+    local version = API.getUserLibraryVersion()
+    e = API.syncAllItems(nil, true)
+    check("refuses to sync or reset with " .. case[2] .. " open in " .. case[1],
+        e and e:find("close it") and onServer("open book") == 0 and API.getUserLibraryVersion() == version, e)
+end
+API.storage_dir = dir .. "/storage"
+
+io.open(dir .. "/storage-other.pdf", "w"):close()
+ReaderUI.instance.document.file = dir .. "/storage-other.pdf"
+e = sync()
+check("syncs while another book is open", e == nil and onServer("open book") == 1, e)
+ReaderUI.instance = nil
+
+API.addOfflineCollection("/")
+API.batchDownload = batchDownload
+local downloads = 0
+API.downloadAndGetPath = function() downloads = downloads + 1 end
+e = API.syncAllItems(function(msg)
+    if msg:find("Downloading") then ReaderUI.instance = { document = { file = pdf } } end
+end)
+check("stops before downloads when a Zotero book is opened during sync", downloads == 0 and e and e:find("close it"), downloads .. " " .. tostring(e))
+ReaderUI.instance = nil
+e = sync()
+check("the next sync downloads the rest", downloads == 1 and e == nil, downloads .. " " .. tostring(e))
+
+local epub = dir .. "/storage/EBOOK/book.epub"
+os.execute("mkdir -p " .. dir .. "/storage/EBOOK && touch " .. epub)
+server.put("EBOOK", { itemType = "attachment", contentType = "application/epub+zip", filename = "book.epub", collections = {}, tags = {} })
+fromComputer("EPUBNOTE", "EBOOK")
+sync()
+API.setAttachmentVersionByKey("EBOOK", 1)
+API.rememberAnnotations({ { zoteroKey = "EPUBNOTE" } })
+edit(function(a) table.insert(a, highlight("epub")) end, epub)
+local doc = DocSettings:open(epub)
+doc:saveSetting("zoteroLibVersion", 1)
+doc:flush()
+os.execute(("touch -d '+5 seconds' '%s'"):format(DocSettings:findSidecarFile(epub)))
+e = sync()
+check("leaves EPUB highlights alone", e == nil and onServer("epub") == 0 and onServer("EPUBNOTE") == 1
+    and #DocSettings:open(epub):readSetting("annotations") == 1, e)
 
 os.exit(failures == 0 and 0 or 1)

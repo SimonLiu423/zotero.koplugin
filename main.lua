@@ -512,8 +512,7 @@ function Plugin:addToMainMenu(menu_items)
                     {
                         text = _("Resync entire collection"),
                         callback = function()
-                            ZoteroAPI.resetSyncState()
-                            self:onZoteroSyncAction()
+                            self:startSync(true)
                         end,
                     },
                 },
@@ -763,7 +762,19 @@ function Plugin:onZoteroBrowserAction()
 end
 
 function Plugin:onZoteroSyncAction()
+    self:startSync()
+end
+
+function Plugin:startSync(resync)
     if not self:checkInitialized() then
+        return
+    end
+    local open_book_error = ZoteroAPI.getOpenBookError()
+    if open_book_error then
+        UIManager:show(InfoMessage:new({
+            text = open_book_error,
+            icon = "notice-warning",
+        }))
         return
     end
     NetworkMgr:runWhenOnline(function()
@@ -771,7 +782,7 @@ function Plugin:onZoteroSyncAction()
             Trapper:info("Synchronizing Zotero library.")
             local e = ZoteroAPI.syncAllItems(function(msg)
                 Trapper:info(msg)
-            end)
+            end, resync)
 
             if e == nil then
                 Trapper:info("Success")
