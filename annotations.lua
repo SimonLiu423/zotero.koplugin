@@ -80,21 +80,31 @@ function Annotations.getPageDimensions(file, pages)
         return nil
     end
 
+    if doc.is_locked then
+        logger.warn("Annotations.getPageDimensions: Needs a password: " .. file)
+        doc:close()
+        return nil
+    end
+
     for pageno, _ in pairs(pages) do
         if zot_dbg_lvl > 2 then
             logger.info("Annotations.getPageDimensions: Processing page " .. pageno)
         end
 
-        -- Get native page dimensions
-        local page_dims = doc:getNativePageDimensions(pageno)
+        -- This raises an error for a page that the file doesn't have, which must not leave doc open
+        local ok, page_dims, bbox = pcall(function()
+            return doc:getNativePageDimensions(pageno), doc:getUsedBBox(pageno)
+        end)
+        if not ok then
+            logger.warn("Annotations.getPageDimensions: Skipping page " .. pageno .. ": " .. tostring(page_dims))
+            goto continue
+        end
         if page_dims == nil then
             logger.err("Annotations.getPageDimensions: Could not get dimensions for page " .. pageno)
             doc:close()
             return nil
         end
 
-        -- Get usedBBox for this specific page
-        local bbox = doc:getUsedBBox(pageno)
         if bbox == nil then
             logger.warn("Annotations.getPageDimensions: Could not get usedBBox for page " ..
                 pageno .. ", using full page")
@@ -124,6 +134,7 @@ function Annotations.getPageDimensions(file, pages)
                 bbox_width, bbox_height
             ))
         end
+        ::continue::
     end
 
     doc:close()
@@ -485,6 +496,12 @@ function Annotations.convertZoteroToKOReader(annotation, page_bbox)
     return koAnnotation
 end
 
+-- Whether an annotation was changed on this device after it was last the same as in Zotero.
+-- Such changes are not uploaded, so Zotero must not overwrite them.
+function Annotations.isEditedOnDevice(annotation)
+    return annotation.datetime_updated ~= annotation.zoteroUploadedEdit
+end
+
 -- Create annotations for a single document using creation_callback.
 -- returns number of items it FAILED to sync (and error if applicable)
 function Annotations.createAnnotations(file_path, key, creation_callback)
@@ -567,6 +584,7 @@ function Annotations.createAnnotations(file_path, key, creation_callback)
             assert(k_index ~= nil)
             k_annotations[k_index].zoteroKey = v.key
             k_annotations[k_index].zoteroVersion = v.version
+            k_annotations[k_index].zoteroUploadedEdit = k_annotations[k_index].datetime_updated
             cnt = cnt + 1
             logger.info("Zotero: New Zotero annotation created: ", JSON.encode(v))
         end

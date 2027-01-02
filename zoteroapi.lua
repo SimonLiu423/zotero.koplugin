@@ -553,6 +553,11 @@ WHERE itemAttachments.syncedVersion > 0;
 -- Only these can have been erased here. Any other one missing from a sidecar was never shown yet.
 local ZOTERO_CREATE_ANNOTATIONS_ON_DEVICE = [[ CREATE TABLE annotationsOnDevice (key TEXT PRIMARY KEY); ]]
 
+-- Keys of the items that someone deleted in Zotero, not this device.
+-- An annotation that is only missing from the database may still exist, or exist nowhere but here.
+local ZOTERO_CREATE_DELETED_IN_ZOTERO = [[ CREATE TABLE IF NOT EXISTS deletedInZotero (key TEXT PRIMARY KEY); ]]
+local ZOTERO_DB_REMEMBER_DELETED = [[ INSERT OR IGNORE INTO deletedInZotero(key) SELECT key FROM items WHERE key = ?; ]]
+
 local ZOTERO_GET_VERSION = [[ SELECT version FROM attachment_versions WHERE key = ?; ]]
 local ZOTERO_SET_VERSION = [[
 INSERT INTO attachment_versions(key,version)
@@ -713,6 +718,7 @@ function API.openDB()
 		if API.db:rowexec("SELECT COUNT(*) FROM sqlite_master WHERE name = 'annotationsOnDevice'") == 0 then
 			API.createAnnotationsOnDevice()
 		end
+		API.db:exec(ZOTERO_CREATE_DELETED_IN_ZOTERO)
         return API.db
     end
 end
@@ -741,6 +747,12 @@ function API.rememberAnnotations(annotations)
             stmt:reset():bind(annotation.zoteroKey):step()
         end
     end
+    stmt:close()
+end
+
+function API.forgetAnnotation(key)
+    local stmt = API.openDB():prepare("DELETE FROM annotationsOnDevice WHERE key = ?;")
+    stmt:bind(key):step()
     stmt:close()
 end
 
@@ -1169,6 +1181,7 @@ function API.fetchZoteroItems(since, progress_callback)
     local stmt_update_itemData = db:prepare(ZOTERO_DB_UPDATE_ITEMDATA)
 	local stmt_get_ItemVersion = db:prepare(ZOTERO_GET_ITEM_VERSION)
 	local stmt_delete_item = db:prepare(ZOTERO_DB_DELETE_ITEM)
+	local stmt_remember_deleted = db:prepare(ZOTERO_DB_REMEMBER_DELETED)
 	local stmt_update_collectionItems = db:prepare(ZOTERO_DB_UPDATE_COLLECTION_ITEMS)
 
     local stmt_upsert_tag = db:prepare(ZOTERO_UPSERT_TAG)
@@ -1202,6 +1215,7 @@ function API.fetchZoteroItems(since, progress_callback)
                         if zot_dbg_lvl > 2 then
                             logger.info("Zotero: Deleting item from local database: " .. deleted_key)
                         end
+                        stmt_remember_deleted:reset():bind(deleted_key):step()
                         stmt_delete_item:reset():bind(deleted_key):step()
                     end
                 end
@@ -1246,6 +1260,7 @@ function API.fetchZoteroItems(since, progress_callback)
                 -- check if we have this item in the local database; if so, delete it:
                 local res = stmt_get_ItemVersion:reset():bind(key):step()
                 if res ~= nil then
+                    stmt_remember_deleted:reset():bind(key):step()
                     stmt_delete_item:reset():bind(key):step()
                 end
             else -- not a deleted item, so we might want to add it to the local database
@@ -1338,6 +1353,7 @@ function API.fetchZoteroItems(since, progress_callback)
     stmt_update_itemData:close()
     stmt_get_ItemVersion:close()
     stmt_delete_item:close()
+    stmt_remember_deleted:close()
     stmt_update_collectionItems:close()
 
     if e ~= nil then
@@ -1470,14 +1486,25 @@ function API.fetchMyPublications(since, progress_callback)
 	--]]
 end
 
--- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
-function API.getOpenBookError()
+local function getOpenFile()
     local reader = require("apps/reader/readerui").instance
     local file = reader and reader.document and reader.document.file
+    return file and (BaseUtil.realpath(file) or file)
+end
+
+-- Compares the file itself, because the Kobo's storage ignores upper and lower case in names
+function API.isFileOpen(path)
+    local open_file = getOpenFile()
+    local a, b = open_file and lfs.attributes(open_file), path and lfs.attributes(path)
+    return a and b and a.dev == b.dev and a.ino == b.ino or false
+end
+
+-- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
+function API.getOpenBookError()
+    local file = getOpenFile()
     if not file then
         return nil
     end
-    file = BaseUtil.realpath(file) or file
     local storage = (BaseUtil.realpath(API.storage_dir) or API.storage_dir) .. "/"
     if file:sub(1, #storage) == storage then
         return _("A Zotero book is open. Please close it first, then sync again.")
@@ -1867,8 +1894,8 @@ function API.checkAttachmentStatus(key)
     if file_ts then -- file already exists locally
         -- get local file version from doc settings file
         local docSettings = DocSettings:open(targetPath)
-        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion", 0)
-        docSettings:close()
+        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion") or 0
+        local needsDownload = docSettings:isTrue("zoteroNeedsDownload")
         -- check what the database expected to find (can be out-of date for many reasons...)
         local local_version, lastSync, itemVersion, itemID = API.getAttachmentVersion(key)
         logger.dbg(
@@ -1883,7 +1910,7 @@ function API.checkAttachmentStatus(key)
             "), item version:",
             itemVersion
         )
-        if libVersionAtLastSync >= item.version then
+        if libVersionAtLastSync >= item.version and not needsDownload then
             logger.info("Zotero: Attachment " .. key .. " -> Up-to-date local file.")
             fileStatus = 2
         else
@@ -1904,6 +1931,9 @@ function API.downloadAttachment(item, targetPath, download_callback)
 
     local key = item.key
     local targetDir, targetPath = API.getDirAndPath(item)
+    if API.isFileOpen(targetPath) then
+        return nil, _("This book is open. Please close it first.")
+    end
     -- Make sure the folder is there...
     lfs.mkdir(targetDir)
 
@@ -2570,8 +2600,7 @@ function API.scanStorage()
                         -- get local file version from doc settings file
                         zotItems = zotItems + 1
                         local docSettings = DocSettings:open(targetPath)
-                        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion", 0)
-                        docSettings:close()
+                        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion") or 0
                         if libVersionAtLastSync >= itemVersion then
                             --logger.info("Zotero: Update db with local file version.")
                             API.setAttachmentVersion(itemID, itemVersion)
@@ -2781,9 +2810,48 @@ function API.getAttachmentInfo(item)
     customSettings:flushCustomMetadata(filePath)
 end
 
+-- Return the attachment item that a file belongs to, or nil if the plugin doesn't manage this file
+function API.getItemByPath(file)
+    file = BaseUtil.realpath(file)
+    local storage = BaseUtil.realpath(API.storage_dir)
+    if not file or not storage or file:sub(1, #storage + 1) ~= storage .. "/" then
+        return nil
+    end
+    local key = file:sub(#storage + 2):match("^([^/]+)/[^/]+$")
+    local item = key and API.getItem(key)
+    if item and item.data.itemType == "attachment" and item.data.filename then
+        local _, path = API.getDirAndPath(item)
+        return BaseUtil.realpath(path) == file and item or nil
+    end
+end
+
+-- Prepare a document that KOReader is opening, whichever way it was opened.
+-- docSettings are the live settings: KOReader reads them next, and writes them back when the document closes.
+function API.prepareOpenDocument(docSettings, file)
+    local item = API.getItemByPath(file)
+    if item == nil or item.data.contentType ~= SUPPORTED_MEDIA_TYPES[1] then
+        return
+    end
+    if API.settings:readSetting("auto_disable_pdf_writing", true) then
+        docSettings:saveSetting("highlight_write_into_pdf", false)
+    end
+    local _, path = API.getDirAndPath(item)
+    local is_same_sidecar = file == path
+        or G_reader_settings:readSetting("document_metadata_folder") ~= "dir"
+        and BaseUtil.basename(file) == BaseUtil.basename(path)
+        and BaseUtil.realpath(BaseUtil.dirname(file)) == BaseUtil.realpath(BaseUtil.dirname(path))
+    if not is_same_sidecar then
+        -- Sync would look at another sidecar file and take the annotations for erased. A link can cause this,
+        -- or the "dir" location, which depends on how the path is written.
+        return
+    end
+    return API.attachItemAnnotations(item, docSettings)
+end
+
 -- Attach Zotero annotations for specified item
 -- by adding them to document settings
-function API.attachItemAnnotations(item, annotation_callback)
+-- openDocSettings: the live settings if the document is being opened, otherwise its sidecar file is used
+function API.attachItemAnnotations(item, openDocSettings)
     if item.data.contentType ~= SUPPORTED_MEDIA_TYPES[1] then
         return "Warning: Can only sync annotations for pdf files for now"
     end
@@ -2795,138 +2863,125 @@ function API.attachItemAnnotations(item, annotation_callback)
         return "Error: could not find item"
     end
 
+    local docSettings = openDocSettings or DocSettings:open(filePath)
+    local lastSyncedLibVersion = docSettings:readSetting("zoteroLibVersion") or 0
+    local libVersion = API.getUserLibraryVersion()
+    if openDocSettings and lastSyncedLibVersion >= libVersion then
+        return
+    end
+    if docSettings:hasNot("annotations") and (docSettings:has("bookmarks") or docSettings:has("highlight")) then
+        -- KOReader converts highlights from before 2024 when it opens the document, but only without "annotations".
+        return "Warning: this document has highlights in an old format"
+    end
+
     -- (Relevant) Zotero annotation keys (currently only for highlights)
     local zoteroItems = {}
-    local zotCount = 0
+    -- Annotations may have been skipped because they are on a page that only the new file has
+    local is_new_file = not openDocSettings and docSettings:isTrue("zoteroNeedsDownload")
+    local needs_check = lastSyncedLibVersion < libVersion or is_new_file
 
-    local docSettings = DocSettings:open(filePath)
-    local lastSyncedLibVersion = docSettings:readSetting("zoteroLibVersion", 0)
-    local libVersion = API.getUserLibraryVersion()
-
-    if lastSyncedLibVersion < libVersion then
-        --print("Checking item\'s annotations in Zotero database")
+    if needs_check then
         -- Scan zotero annotations.
-        local db = API.openDB()
-        local stmt_get_ItemAnnotationInfo = db:prepare(ZOTERO_GET_ITEM_ANNOTATIONS_INFO)
-
+        local stmt_get_ItemAnnotationInfo = API.openDB():prepare(ZOTERO_GET_ITEM_ANNOTATIONS_INFO)
         local row = stmt_get_ItemAnnotationInfo:bind(itemKey):step()
         while row ~= nil do
-            local key = row[1]
-            zoteroItems[key] = { ["version"] = tonumber(row[2]), ["syncedVersion"] = tonumber(row[3]) }
-            zotCount = zotCount + 1
+            zoteroItems[row[1]] = { ["version"] = tonumber(row[2]), ["onDevice"] = tonumber(row[4]) == 1 }
             row = stmt_get_ItemAnnotationInfo:step(row)
         end
-        --print(JSON.encode(zoteroItems))
+        stmt_get_ItemAnnotationInfo:close()
     end
-    if zotCount > 0 then
-        -- Find all the annotations that KOReader knows about from DocSettings
-        local koreaderAnnotations = docSettings:readSetting("annotations", {})
-        --print(#koreaderAnnotations .. " KOReader Annotations. ")
 
-        local localZotAnn = {}
-        -- If there are locally stored KOReader annotations, check them to identify Zotero annotations
-        local annotationsToRemove = {}
-        for idx, ann in ipairs(koreaderAnnotations) do
-            if ann.zoteroKey ~= nil then
-                if zoteroItems[ann.zoteroKey] ~= nil then
-                    localZotAnn[ann.zoteroKey] = { ["position"] = idx, ["version"] = ann.zoteroVersion }
-                else
-                    -- Check if the annotation still exists in the database
-                    local item = API.getItem(ann.zoteroKey)
-                    if item == nil then
-                        logger.info(
-                            "Zotero: DELETION BUG FIX: Delete local Zotero annotation "
-                            .. ann.zoteroKey
-                            .. " (not found in database)"
-                        )
-                        table.insert(annotationsToRemove, idx)
-                    elseif ann.zoteroVersion < libVersion then
-                        logger.info("Zotero: Delete local Zotero annotation " .. ann.zoteroKey .. " (version outdated)")
-                        table.insert(annotationsToRemove, idx)
-                    end
-                end
+    -- Work on a copy, so that an error can't leave the live settings half changed
+    local koreaderAnnotations = {}
+    local changed = false
+    if needs_check then
+        local stmt_is_deleted = API.openDB():prepare("SELECT 1 FROM deletedInZotero WHERE key = ?;")
+        for _, ann in ipairs(docSettings:readSetting("annotations") or {}) do
+            local key = ann.zoteroKey
+            local zoteroItem = key and zoteroItems[key]
+            local is_edited = Annotations.isEditedOnDevice(ann)
+            if zoteroItem then
+                zoteroItem.keep = is_edited or (ann.zoteroVersion or 0) >= zoteroItem.version
+                zoteroItem.position = #koreaderAnnotations + 1
+            end
+            if key and not zoteroItem and not is_edited and API.getItem(key) == nil
+                and stmt_is_deleted:reset():bind(key):step() then
+                logger.info("Zotero: Remove annotation " .. key .. ", which was deleted in Zotero")
+                changed = true
+            else
+                table.insert(koreaderAnnotations, ann)
             end
         end
+        stmt_is_deleted:close()
 
-        -- Remove annotations in reverse order to maintain correct indices
-        for i = #annotationsToRemove, 1, -1 do
-            table.remove(koreaderAnnotations, annotationsToRemove[i])
-        end
-
-        -- Build a list of pages that need BBOX data
-        if zot_dbg_lvl > 1 then
-            logger.info("Zotero: Building list of pages that need BBOX data")
-        end
+        -- Get BBOX data for all pages with new or updated annotations
+        local newItems = {}
         local pages_needed = {}
-        for key, itemInfo in pairs(zoteroItems) do
-            local item = API.getItem(key)
-            if item and item.data and item.data.annotationPosition then
-                local pos = JSON.decode(item.data.annotationPosition)
-                local page = pos.pageIndex + 1
-                pages_needed[page] = true
-                if zot_dbg_lvl > 2 then
-                    logger.info("Zotero: Page " .. page .. " needs BBOX data for annotation " .. key)
-                end
+        for key, zoteroItem in pairs(zoteroItems) do
+            -- Erased on this device, but the last sync could not delete it in Zotero
+            local is_erased = zoteroItem.onDevice and not zoteroItem.position and zoteroItem.version <= lastSyncedLibVersion
+            local annotation = not zoteroItem.keep and not is_erased and API.getItem(key)
+            if annotation and annotation.data and annotation.data.annotationPosition then
+                newItems[key] = annotation
+                pages_needed[JSON.decode(annotation.data.annotationPosition).pageIndex + 1] = true
             end
         end
+        if next(newItems) ~= nil then
+            -- The path as KOReader opened it, so that an open document is reused
+            local page_dimensions = Annotations.getPageDimensions(docSettings:readSetting("doc_path"), pages_needed)
+            if page_dimensions == nil then
+                logger.err("Zotero: Could not get page dimensions for " .. filePath)
+                return "Error: Could not get page dimensions"
+            end
 
-        -- Get BBOX data for all pages that have annotations
-        if zot_dbg_lvl > 1 then
-            logger.info("Zotero: Getting BBOX dimensions for pages: " .. JSON.encode(pages_needed))
-        end
-        local page_dimensions = Annotations.getPageDimensions(filePath, pages_needed)
-        if page_dimensions == nil then
-            logger.err("Zotero: Could not get page dimensions for " .. filePath)
-            return "Error: Could not get page dimensions"
-        end
-
-        -- Convert Zotero annotations to KOReader format using per-page BBOX
-        for key, itemInfo in pairs(zoteroItems) do
-            local item = API.getItem(key)
-            if item and item.data and item.data.annotationPosition then
-                local pos = JSON.decode(item.data.annotationPosition)
-                local page = pos.pageIndex + 1
-                local page_bbox = page_dimensions[page]
-
-                if page_bbox == nil then
+            -- Convert Zotero annotations to KOReader format using per-page BBOX
+            for key, annotation in pairs(newItems) do
+                local page = JSON.decode(annotation.data.annotationPosition).pageIndex + 1
+                if page_dimensions[page] == nil then
                     logger.err("Zotero: No BBOX data for page " .. page .. " of annotation " .. key .. ", skipping")
+                    if not zoteroItems[key].position then
+                        -- It may have been on this device before. Sync must not take it for erased now.
+                        API.forgetAnnotation(key)
+                    end
                 else
-                    if zot_dbg_lvl > 1 then
-                        logger.info("Zotero: Converting annotation " .. key .. " on page " .. page)
-                    end
-                    if localZotAnn[key] == nil then
-                        table.insert(koreaderAnnotations, Annotations.convertZoteroToKOReader(item, page_bbox))
-                    elseif localZotAnn[key].version < itemInfo.version then
-                        logger.info("Zotero: Updating annotation " .. key)
-                        koreaderAnnotations[localZotAnn[key].position] = Annotations.convertZoteroToKOReader(item,
-                            page_bbox)
-                    end
+                    logger.dbg("Zotero: Adding or updating annotation " .. key)
+                    koreaderAnnotations[zoteroItems[key].position or #koreaderAnnotations + 1] =
+                        Annotations.convertZoteroToKOReader(annotation, page_dimensions[page])
+                    changed = true
                 end
             end
         end
-        --print(JSON.encode(koreaderAnnotations))
+    end
+
+    if changed then
         -- Unsorted annotations seem to lead to spurious results when displaying notes!
         -- So seems important to have them in the right order before saving them
 
         -- Use zoteroSortIndex for sorting.
         -- No idea how this index is generated, but this seems to work...
         local comparator = function(a, b)
-            return (a.page .. (a.zoteroSortIndex or "") < b.page .. (b.zoteroSortIndex or ""))
+            if a.page ~= b.page then
+                return a.page < b.page
+            end
+            return (a.zoteroSortIndex or "") < (b.zoteroSortIndex or "")
         end
         table.sort(koreaderAnnotations, comparator)
-
-        -- Write to sdr file
         docSettings:saveSetting("annotations", koreaderAnnotations)
-        API.rememberAnnotations(koreaderAnnotations)
-        -- Save BBOX dimensions per page for future use
-        logger.info("Zotero: Saving BBOX dimensions for " .. table.getn(page_dimensions) .. " pages")
-        docSettings:saveSetting("page_bboxes", page_dimensions)
     else
         logger.info("Zotero: item annotations up to date.")
     end
-    -- Write new lib version to sdr file
+
+    if not openDocSettings then
+        docSettings:delSetting("zoteroNeedsDownload")
+    elseif lastSyncedLibVersion < item.version then
+        -- zoteroLibVersion used to tell this, but the annotations are now newer than the file.
+        docSettings:saveSetting("zoteroNeedsDownload", true)
+    end
     docSettings:saveSetting("zoteroLibVersion", libVersion)
-    docSettings:flush()
+    -- Sync takes remembered annotations that are not in the sidecar file for erased, so they must be in there first.
+    if (openDocSettings and not changed) or docSettings:flush() then
+        API.rememberAnnotations(docSettings:readSetting("annotations") or {})
+    end
 end
 
 return API

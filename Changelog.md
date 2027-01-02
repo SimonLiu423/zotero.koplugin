@@ -8,6 +8,9 @@
 - The sync message shows why an upload failed
 - Sync no longer starts while a Zotero book is open, which could delete its annotations from Zotero
 - Annotations in EPUB and HTML files no longer break the sync. They stay on the device
+- Opening a paper from History, the file manager or Collections also shows its Zotero annotations and turns off writing into the PDF
+- Opening a paper no longer removes annotations that exist only on the device, or overwrites notes edited there
+- Opening a paper that is already open no longer makes the next sync delete its new annotations from Zotero
 - Setting up a new database works with the SQLite version in KOReader 2026.07
 
 ## [JA-JD 1.2 RC1] - 2026-05-03
