@@ -1486,9 +1486,11 @@ local function getOpenFile()
     return file and (BaseUtil.realpath(file) or file)
 end
 
+-- Compares the file itself, because the Kobo's storage ignores upper and lower case in names
 function API.isFileOpen(path)
-    local file = getOpenFile()
-    return file ~= nil and file == (BaseUtil.realpath(path) or path)
+    local open_file = getOpenFile()
+    local a, b = open_file and lfs.attributes(open_file), lfs.attributes(path)
+    return a and b and a.dev == b.dev and a.ino == b.ino or false
 end
 
 -- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
