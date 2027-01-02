@@ -408,15 +408,16 @@ function Plugin:init()
     xpcall(self.initBrowser, self.initError, self)
     self.initialized = init_done
 
-    logger.dbg("Zotero: successfully initialized!")
-end
-
--- KOReader sends this for every document it opens, before it reads the settings
-function Plugin:onDocSettingsLoad(doc_settings, document)
-    local ok, e = pcall(ZoteroAPI.prepareOpenDocument, doc_settings, document.file)
-    if not ok then
-        logger.err("Zotero: Could not prepare document: " .. tostring(e))
+    if self.ui.document then
+        -- KOReader reads the settings right after this. Its DocSettingsLoad event would fit better,
+        -- but another plugin can keep that from getting here. KOReader's own docsettingtweak always does.
+        local ok, e = pcall(ZoteroAPI.prepareOpenDocument, self.ui.doc_settings, self.ui.document.file)
+        if not ok then
+            logger.err("Zotero: Could not prepare document: " .. tostring(e))
+        end
     end
+
+    logger.dbg("Zotero: successfully initialized!")
 end
 
 function Plugin:initError(e)

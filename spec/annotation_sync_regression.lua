@@ -92,12 +92,14 @@ API.settings:saveSetting("api_key", "test")
 local batchDownload = API.batchDownload
 API.batchDownload = function() return 0, {} end
 
--- Let KOReader load this plugin, and no other
+-- Let KOReader load this plugin, and one of its own that stops the DocSettingsLoad event
 local UIManager = require("ui/uimanager")
 local PluginLoader = require("pluginloader")
 local zotero = dofile(plugin .. "/main.lua")
 zotero.path, zotero.initAPI = plugin, function() end
-PluginLoader.enabled_plugins, PluginLoader.disabled_plugins, PluginLoader.loaded_plugins = { zotero }, {}, {}
+local docsettingtweak = dofile("plugins/docsettingtweak.koplugin/main.lua")
+docsettingtweak.path = "plugins/docsettingtweak.koplugin"
+PluginLoader.enabled_plugins, PluginLoader.disabled_plugins, PluginLoader.loaded_plugins = { docsettingtweak, zotero }, {}, {}
 local function open(file)
     ReaderUI:doShowReader(file or pdf)
     return ReaderUI.instance
