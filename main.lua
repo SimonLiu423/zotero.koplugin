@@ -409,15 +409,32 @@ function Plugin:init()
     self.initialized = init_done
 
     if self.ui.document then
-        -- KOReader reads the settings right after this. Its DocSettingsLoad event would fit better,
-        -- but another plugin can keep that from getting here. KOReader's own docsettingtweak always does.
-        local ok, e = pcall(ZoteroAPI.prepareOpenDocument, self.ui.doc_settings, self.ui.document.file)
-        if not ok then
-            logger.err("Zotero: Could not prepare document: " .. tostring(e))
-        end
+        self:prepareDocumentOnReadSettings()
     end
 
     logger.dbg("Zotero: successfully initialized!")
+end
+
+-- Highlights must be added after all plugins have changed the settings, and before KOReader reads them.
+-- The DocSettingsLoad event is no help: KOReader's own docsettingtweak plugin stops it, and can replace all settings.
+-- So this gets the ReadSettings event before the other modules. Only the view comes first, which KOReader draws.
+function Plugin:prepareDocumentOnReadSettings()
+    local file = self.ui.document.file
+    local data = self.ui.doc_settings and self.ui.doc_settings.data
+    table.insert(self.ui, 2, WidgetContainer:new{
+        onReadSettings = function(_, doc_settings)
+            if doc_settings.data ~= data and data then
+                -- Replaced by defaults for a folder, which may be copied from another paper
+                for _, key in ipairs({ "annotations", "zoteroLibVersion", "zoteroNeedsDownload" }) do
+                    doc_settings.data[key] = data[key]
+                end
+            end
+            local ok, e = pcall(ZoteroAPI.prepareOpenDocument, doc_settings, file)
+            if not ok then
+                logger.err("Zotero: Could not prepare document: " .. tostring(e))
+            end
+        end,
+    })
 end
 
 function Plugin:initError(e)

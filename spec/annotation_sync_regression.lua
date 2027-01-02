@@ -97,6 +97,12 @@ local UIManager = require("ui/uimanager")
 local PluginLoader = require("pluginloader")
 local zotero = dofile(plugin .. "/main.lua")
 zotero.path, zotero.initAPI = plugin, function() end
+-- It also replaces the settings of new papers in this folder, with defaults copied from another paper.
+G_reader_settings:saveSetting("home_dir", "/tmp")
+local defaults = io.open(require("datastorage"):getSettingsDir() .. "/directory_defaults.lua", "w")
+defaults:write('return { ["' .. dir .. '/storage/TWEAKED"] = { zoteroLibVersion = 999999, highlight_write_into_pdf = true, kopt_font_size = 7,',
+    ' annotations = { { page = 1, text = "from another paper", drawer = "lighten", datetime = "2026-10-11 15:00:00" } } } }')
+defaults:close()
 local docsettingtweak = dofile("plugins/docsettingtweak.koplugin/main.lua")
 docsettingtweak.path = "plugins/docsettingtweak.koplugin"
 PluginLoader.enabled_plugins, PluginLoader.disabled_plugins, PluginLoader.loaded_plugins = { docsettingtweak, zotero }, {}, {}
@@ -415,6 +421,32 @@ DocumentRegistry.openDocument = openDocument
 reader = open(solo)
 check("highlights of a PDF with a password appear once it is unlocked", find(reader.annotation.annotations, "RESETONE"))
 close(solo)
+
+local tweaked = dir .. "/storage/TWEAKED/tweaked.pdf"
+os.execute("mkdir -p " .. dir .. "/storage/TWEAKED")
+writePdf(tweaked)
+server.put("TWEAKED", { itemType = "attachment", linkMode = "imported_file", contentType = "application/pdf", filename = "tweaked.pdf", collections = {}, tags = {} })
+fromComputer("TWEAKONE", "TWEAKED")
+sync()
+API.setAttachmentVersionByKey("TWEAKED", 1)
+API.attachItemAnnotations(API.getItem("TWEAKED"))
+reader = open(tweaked)
+check("defaults for a folder don't replace highlights", find(reader.annotation.annotations, "TWEAKONE") and #reader.annotation.annotations == 1
+    and reader.highlight.highlight_write_into_pdf == false)
+check("other defaults for the folder still work", reader.doc_settings:readSetting("kopt_font_size") == 7)
+close(tweaked)
+e = sync()
+check("defaults for a folder delete nothing in Zotero", onServer("TWEAKONE") == 1 and onServer("from another paper") == 0, e)
+
+-- Another instance of the plugin for a book that is already open must not touch its settings
+reader = open(tweaked)
+fromComputer("LATER", "TWEAKED")
+API.fetchZoteroItems(API.getUserLibraryVersion())
+API.setUserLibraryVersion(server.version)
+zotero:new{ ui = reader, document = reader.document }
+close(tweaked)
+e = sync()
+check("loading the plugin again for an open book deletes nothing in Zotero", onServer("LATER") == 1, e)
 
 local getPageDimensions = Annotations.getPageDimensions
 Annotations.getPageDimensions = function() error("broken page") end
