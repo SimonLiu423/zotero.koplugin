@@ -395,6 +395,7 @@ close(solo)
 
 -- The same paper, reset and with the old file again
 writePdf(solo)
+os.execute("touch -d '-1 hour' '" .. solo .. "'") -- KOReader caches page sizes by modification time
 os.remove(DocSettings:findSidecarFile(solo))
 open(solo)
 close(solo)
