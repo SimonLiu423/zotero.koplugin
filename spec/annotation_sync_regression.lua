@@ -233,6 +233,7 @@ ReaderUI.instance.document.file = dir .. "/storage-other.pdf"
 e = sync()
 check("syncs while another book is open", e == nil and onServer("open book") == 1, e)
 ReaderUI.instance = nil
+check("no file is open when no book is open", not API.isFileOpen(nil) and not API.isFileOpen(pdf))
 
 API.addOfflineCollection("/")
 API.batchDownload = batchDownload
@@ -390,6 +391,26 @@ https.request = request
 reader = open(solo)
 check("a highlight on a page that only the new file has appears after the download",
     reader.document:getPageCount() == 2 and find(reader.annotation.annotations, "PAGETWO"), download_error)
+close(solo)
+
+-- The same paper, reset and with the old file again
+writePdf(solo)
+os.remove(DocSettings:findSidecarFile(solo))
+open(solo)
+close(solo)
+e = sync()
+check("a highlight that can't be shown any more is not deleted from Zotero", onServer("PAGETWO") == 1, e)
+local DocumentRegistry = require("document/documentregistry")
+for _, page in ipairs({ 0, 2 }) do Annotations.getPageDimensions(solo, { [page] = true }) end
+check("a missing page does not keep the document open", DocumentRegistry:getReferenceCount(solo) == nil)
+
+os.remove(DocSettings:findSidecarFile(solo))
+local openDocument = DocumentRegistry.openDocument
+DocumentRegistry.openDocument = function() return { is_locked = true, getPageCount = function() return 0 end, close = function() end } end
+API.attachItemAnnotations(API.getItem("SOLO"))
+DocumentRegistry.openDocument = openDocument
+reader = open(solo)
+check("highlights of a PDF with a password appear once it is unlocked", find(reader.annotation.annotations, "RESETONE"))
 close(solo)
 
 local getPageDimensions = Annotations.getPageDimensions

@@ -80,27 +80,31 @@ function Annotations.getPageDimensions(file, pages)
         return nil
     end
 
-    local page_count = doc:getPageCount()
+    if doc.is_locked then
+        logger.warn("Annotations.getPageDimensions: Needs a password: " .. file)
+        doc:close()
+        return nil
+    end
+
     for pageno, _ in pairs(pages) do
-        if pageno > page_count then
-            -- The file is older than the annotation. Asking for this page would raise an error and leave doc open.
-            logger.warn("Annotations.getPageDimensions: No page " .. pageno .. " in " .. file)
-            goto continue
-        end
         if zot_dbg_lvl > 2 then
             logger.info("Annotations.getPageDimensions: Processing page " .. pageno)
         end
 
-        -- Get native page dimensions
-        local page_dims = doc:getNativePageDimensions(pageno)
+        -- This raises an error for a page that the file doesn't have, which must not leave doc open
+        local ok, page_dims, bbox = pcall(function()
+            return doc:getNativePageDimensions(pageno), doc:getUsedBBox(pageno)
+        end)
+        if not ok then
+            logger.warn("Annotations.getPageDimensions: Skipping page " .. pageno .. ": " .. tostring(page_dims))
+            goto continue
+        end
         if page_dims == nil then
             logger.err("Annotations.getPageDimensions: Could not get dimensions for page " .. pageno)
             doc:close()
             return nil
         end
 
-        -- Get usedBBox for this specific page
-        local bbox = doc:getUsedBBox(pageno)
         if bbox == nil then
             logger.warn("Annotations.getPageDimensions: Could not get usedBBox for page " ..
                 pageno .. ", using full page")

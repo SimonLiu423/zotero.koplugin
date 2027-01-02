@@ -750,6 +750,12 @@ function API.rememberAnnotations(annotations)
     stmt:close()
 end
 
+function API.forgetAnnotation(key)
+    local stmt = API.openDB():prepare("DELETE FROM annotationsOnDevice WHERE key = ?;")
+    stmt:bind(key):step()
+    stmt:close()
+end
+
 -- TODO: call this at appropriate time
 function API.closeDB()
     if API.db ~= nil then
@@ -1489,7 +1495,7 @@ end
 -- Compares the file itself, because the Kobo's storage ignores upper and lower case in names
 function API.isFileOpen(path)
     local open_file = getOpenFile()
-    local a, b = open_file and lfs.attributes(open_file), lfs.attributes(path)
+    local a, b = open_file and lfs.attributes(open_file), path and lfs.attributes(path)
     return a and b and a.dev == b.dev and a.ino == b.ino or false
 end
 
@@ -2933,6 +2939,10 @@ function API.attachItemAnnotations(item, openDocSettings)
                 local page = JSON.decode(annotation.data.annotationPosition).pageIndex + 1
                 if page_dimensions[page] == nil then
                     logger.err("Zotero: No BBOX data for page " .. page .. " of annotation " .. key .. ", skipping")
+                    if not zoteroItems[key].position then
+                        -- It may have been on this device before. Sync must not take it for erased now.
+                        API.forgetAnnotation(key)
+                    end
                 else
                     logger.dbg("Zotero: Adding or updating annotation " .. key)
                     koreaderAnnotations[zoteroItems[key].position or #koreaderAnnotations + 1] =
