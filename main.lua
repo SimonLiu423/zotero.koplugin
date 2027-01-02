@@ -20,7 +20,6 @@ local ButtonDialog = require("ui/widget/buttondialog")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local NetworkMgr = require("ui/network/manager")
-local DocSettings = require("docsettings")
 local Trapper = require("frontend/ui/trapper")
 
 local DEFAULT_LINES_PER_PAGE = 14
@@ -31,21 +30,6 @@ local table_empty = function(table)
     -- see https://stackoverflow.com/a/1252776
     local next = next
     return (next(table) == nil)
-end
-
--- Function to disable PDF annotation writing for Zotero files
-local function configureZoteroDocumentSettings(file_path)
-    if file_path and file_path:match("%.pdf$") then
-        -- Check if auto-disable setting is enabled
-        local auto_disable = ZoteroAPI.getSettings():readSetting("auto_disable_pdf_writing", true)
-        if auto_disable then
-            logger.info("Zotero: Configuring PDF settings for Zotero document: " .. file_path)
-            local doc_settings = DocSettings:open(file_path)
-            doc_settings:saveSetting("highlight_write_into_pdf", false)
-            doc_settings:flush()
-            logger.info("Zotero: Disabled PDF annotation writing for Zotero document")
-        end
-    end
 end
 
 local ZoteroBrowser = Menu:extend({
@@ -131,7 +115,8 @@ function ZoteroBrowser:openAttachment(key)
 		UIManager:show(b)
 	else
         targetDir, full_path = ZoteroAPI.getDirAndPath(item)
-        if fileStatus < 2 then  -- file needs downloading
+        -- file needs downloading. If it is already open it is only opened again, which shows new annotations.
+        if fileStatus < 2 and not ZoteroAPI.isFileOpen(full_path) then
             NetworkMgr:runWhenOnline(function()
                 local full_path, e = ZoteroAPI.downloadAttachment(item, full_path)
                 if e ~= nil or full_path == nil then
@@ -143,15 +128,11 @@ function ZoteroBrowser:openAttachment(key)
                     UIManager:show(b)
                 end
             end)
-        else
-            -- Check whether there are any annotations that need to be attached and save library version to sdr file
-            ZoteroAPI.attachItemAnnotations(item)
         end
     end
     --logger.info("Zotero:openAttachment path: " .. full_path)
 	if full_path and lfs.attributes(full_path) then 
 		UIManager:close(self.download_dialog)
-		configureZoteroDocumentSettings(full_path)
 		local ReaderUI = require("apps/reader/readerui")
 		self.close_callback()
 		ReaderUI:showReader(full_path)
@@ -428,6 +409,14 @@ function Plugin:init()
     self.initialized = init_done
 
     logger.dbg("Zotero: successfully initialized!")
+end
+
+-- KOReader sends this for every document it opens, before it reads the settings
+function Plugin:onDocSettingsLoad(doc_settings, document)
+    local ok, e = pcall(ZoteroAPI.prepareOpenDocument, doc_settings, document.file)
+    if not ok then
+        logger.err("Zotero: Could not prepare document: " .. tostring(e))
+    end
 end
 
 function Plugin:initError(e)

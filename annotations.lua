@@ -485,6 +485,12 @@ function Annotations.convertZoteroToKOReader(annotation, page_bbox)
     return koAnnotation
 end
 
+-- Whether an annotation was changed on this device after it was last the same as in Zotero.
+-- Such changes are not uploaded, so Zotero must not overwrite them.
+function Annotations.isEditedOnDevice(annotation)
+    return annotation.datetime_updated ~= annotation.zoteroUploadedEdit
+end
+
 -- Create annotations for a single document using creation_callback.
 -- returns number of items it FAILED to sync (and error if applicable)
 function Annotations.createAnnotations(file_path, key, creation_callback)
@@ -567,6 +573,7 @@ function Annotations.createAnnotations(file_path, key, creation_callback)
             assert(k_index ~= nil)
             k_annotations[k_index].zoteroKey = v.key
             k_annotations[k_index].zoteroVersion = v.version
+            k_annotations[k_index].zoteroUploadedEdit = k_annotations[k_index].datetime_updated
             cnt = cnt + 1
             logger.info("Zotero: New Zotero annotation created: ", JSON.encode(v))
         end
