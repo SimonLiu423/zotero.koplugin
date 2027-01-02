@@ -80,7 +80,13 @@ function Annotations.getPageDimensions(file, pages)
         return nil
     end
 
+    local page_count = doc:getPageCount()
     for pageno, _ in pairs(pages) do
+        if pageno > page_count then
+            -- The file is older than the annotation. Asking for this page would raise an error and leave doc open.
+            logger.warn("Annotations.getPageDimensions: No page " .. pageno .. " in " .. file)
+            goto continue
+        end
         if zot_dbg_lvl > 2 then
             logger.info("Annotations.getPageDimensions: Processing page " .. pageno)
         end
@@ -124,6 +130,7 @@ function Annotations.getPageDimensions(file, pages)
                 bbox_width, bbox_height
             ))
         end
+        ::continue::
     end
 
     doc:close()

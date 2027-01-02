@@ -1487,7 +1487,8 @@ local function getOpenFile()
 end
 
 function API.isFileOpen(path)
-    return getOpenFile() == (BaseUtil.realpath(path) or path)
+    local file = getOpenFile()
+    return file ~= nil and file == (BaseUtil.realpath(path) or path)
 end
 
 -- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
@@ -1885,9 +1886,8 @@ function API.checkAttachmentStatus(key)
     if file_ts then -- file already exists locally
         -- get local file version from doc settings file
         local docSettings = DocSettings:open(targetPath)
-        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion", 0)
+        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion") or 0
         local needsDownload = docSettings:isTrue("zoteroNeedsDownload")
-        docSettings:close()
         -- check what the database expected to find (can be out-of date for many reasons...)
         local local_version, lastSync, itemVersion, itemID = API.getAttachmentVersion(key)
         logger.dbg(
@@ -2592,8 +2592,7 @@ function API.scanStorage()
                         -- get local file version from doc settings file
                         zotItems = zotItems + 1
                         local docSettings = DocSettings:open(targetPath)
-                        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion", 0)
-                        docSettings:close()
+                        local libVersionAtLastSync = docSettings:readSetting("zoteroLibVersion") or 0
                         if libVersionAtLastSync >= itemVersion then
                             --logger.info("Zotero: Update db with local file version.")
                             API.setAttachmentVersion(itemID, itemVersion)
@@ -2829,8 +2828,13 @@ function API.prepareOpenDocument(docSettings, file)
         docSettings:saveSetting("highlight_write_into_pdf", false)
     end
     local _, path = API.getDirAndPath(item)
-    if file ~= path and G_reader_settings:readSetting("document_metadata_folder") == "dir" then
-        -- This location depends on how the path is written, so sync would look at another sidecar file.
+    local is_same_sidecar = file == path
+        or G_reader_settings:readSetting("document_metadata_folder") ~= "dir"
+        and BaseUtil.basename(file) == BaseUtil.basename(path)
+        and BaseUtil.realpath(BaseUtil.dirname(file)) == BaseUtil.realpath(BaseUtil.dirname(path))
+    if not is_same_sidecar then
+        -- Sync would look at another sidecar file and take the annotations for erased. A link can cause this,
+        -- or the "dir" location, which depends on how the path is written.
         return
     end
     return API.attachItemAnnotations(item, docSettings)
@@ -2864,15 +2868,16 @@ function API.attachItemAnnotations(item, openDocSettings)
 
     -- (Relevant) Zotero annotation keys (currently only for highlights)
     local zoteroItems = {}
-    local zotCount = 0
+    -- Annotations may have been skipped because they are on a page that only the new file has
+    local is_new_file = not openDocSettings and docSettings:isTrue("zoteroNeedsDownload")
+    local needs_check = lastSyncedLibVersion < libVersion or is_new_file
 
-    if lastSyncedLibVersion < libVersion then
+    if needs_check then
         -- Scan zotero annotations.
         local stmt_get_ItemAnnotationInfo = API.openDB():prepare(ZOTERO_GET_ITEM_ANNOTATIONS_INFO)
         local row = stmt_get_ItemAnnotationInfo:bind(itemKey):step()
         while row ~= nil do
-            zoteroItems[row[1]] = { ["version"] = tonumber(row[2]) }
-            zotCount = zotCount + 1
+            zoteroItems[row[1]] = { ["version"] = tonumber(row[2]), ["onDevice"] = tonumber(row[4]) == 1 }
             row = stmt_get_ItemAnnotationInfo:step(row)
         end
         stmt_get_ItemAnnotationInfo:close()
@@ -2881,7 +2886,7 @@ function API.attachItemAnnotations(item, openDocSettings)
     -- Work on a copy, so that an error can't leave the live settings half changed
     local koreaderAnnotations = {}
     local changed = false
-    if zotCount > 0 then
+    if needs_check then
         local stmt_is_deleted = API.openDB():prepare("SELECT 1 FROM deletedInZotero WHERE key = ?;")
         for _, ann in ipairs(docSettings:readSetting("annotations") or {}) do
             local key = ann.zoteroKey
@@ -2905,7 +2910,9 @@ function API.attachItemAnnotations(item, openDocSettings)
         local newItems = {}
         local pages_needed = {}
         for key, zoteroItem in pairs(zoteroItems) do
-            local annotation = not zoteroItem.keep and API.getItem(key)
+            -- Erased on this device, but the last sync could not delete it in Zotero
+            local is_erased = zoteroItem.onDevice and not zoteroItem.position and zoteroItem.version <= lastSyncedLibVersion
+            local annotation = not zoteroItem.keep and not is_erased and API.getItem(key)
             if annotation and annotation.data and annotation.data.annotationPosition then
                 newItems[key] = annotation
                 pages_needed[JSON.decode(annotation.data.annotationPosition).pageIndex + 1] = true
@@ -2941,7 +2948,10 @@ function API.attachItemAnnotations(item, openDocSettings)
         -- Use zoteroSortIndex for sorting.
         -- No idea how this index is generated, but this seems to work...
         local comparator = function(a, b)
-            return (a.page .. (a.zoteroSortIndex or "") < b.page .. (b.zoteroSortIndex or ""))
+            if a.page ~= b.page then
+                return a.page < b.page
+            end
+            return (a.zoteroSortIndex or "") < (b.zoteroSortIndex or "")
         end
         table.sort(koreaderAnnotations, comparator)
         docSettings:saveSetting("annotations", koreaderAnnotations)

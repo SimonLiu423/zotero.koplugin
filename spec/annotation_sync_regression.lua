@@ -42,6 +42,7 @@ package.loaded["ssl.https"] = { request = function(req)
         headers["last-modified-version"] = server.version
         return reply(200, { successful = successful, unchanged = {}, failed = {} })
     elseif req.method == "DELETE" then
+        if server.reject_deletes then return reply(server.reject_deletes) end
         local key = req.url:match("/items/(%w+)$")
         if server.items[key].version > condition then return reply(412) end
         server.items[key] = nil
@@ -77,9 +78,10 @@ local API = require("zoteroapi")
 local dir = "/tmp/zotero-test"
 os.execute("rm -rf " .. dir .. " && mkdir -p " .. dir .. "/storage/PAPER")
 local pdf = dir .. "/storage/PAPER/paper.pdf"
-local function writePdf(path)
+local function writePdf(path, pages)
     local f = io.open(path, "w")
-    f:write("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n",
+    f:write("%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n",
+        ("2 0 obj<</Type/Pages/Kids[%s]/Count %d>>endobj\n"):format(("3 0 R "):rep(pages or 1), pages or 1),
         "3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 800]>>endobj\ntrailer<</Root 1 0 R>>\n")
     f:close()
 end
@@ -245,6 +247,8 @@ e = sync()
 check("the next sync downloads the rest", downloads == 1 and e == nil, downloads .. " " .. tostring(e))
 
 -- Opening a paper, however it is opened
+local fakePageDimensions = Annotations.getPageDimensions
+Annotations.getPageDimensions = dofile(plugin .. "/annotations.lua").getPageDimensions
 openPaper()
 fromComputer("HISTORY1")
 sync()
@@ -313,6 +317,81 @@ edit(function() end)
 e = sync()
 check("losing power while opening a paper deletes nothing in Zotero", onServer("POWEROFF") == 1, e)
 
+fromComputer("ERASED")
+sync()
+reader = open()
+table.remove(reader.annotation.annotations, select(2, find(reader.annotation.annotations, "ERASED")))
+close()
+server.put("UNRELATED", { itemType = "book", collections = {}, tags = {} })
+server.reject_deletes = 500
+sync()
+server.reject_deletes = nil
+reader = open()
+check("an erased highlight stays erased when Zotero could not delete it yet", not find(reader.annotation.annotations, "ERASED"))
+close()
+e = sync()
+check("the next sync deletes it", onServer("ERASED") == 0, e)
+
+fromComputer("LINKED")
+sync()
+os.execute(("ln -s '%s' '%s'"):format(pdf, dir .. "/link.pdf"))
+open(dir .. "/link.pdf")
+close(dir .. "/link.pdf")
+edit(function() end)
+e = sync()
+check("opening a paper through a link deletes nothing in Zotero", onServer("LINKED") == 1, e)
+
+local solo = dir .. "/storage/SOLO/solo.pdf"
+os.execute("mkdir -p " .. dir .. "/storage/SOLO")
+writePdf(solo)
+server.put("SOLO", { itemType = "attachment", linkMode = "imported_file", contentType = "application/pdf", filename = "solo.pdf", collections = {}, tags = {} })
+fromComputer("ONLYONE", "SOLO")
+sync()
+API.setAttachmentVersionByKey("SOLO", 1)
+open(solo)
+close(solo)
+server.items.ONLYONE, server.deleted = nil, { "ONLYONE" }
+server.put("UNRELATED", { itemType = "book", collections = {}, tags = {} })
+sync()
+server.deleted = {}
+reader = open(solo)
+check("the last highlight of a paper disappears when deleted in Zotero", not find(reader.annotation.annotations, "ONLYONE"))
+close(solo)
+
+fromComputer("RESETONE", "SOLO")
+sync()
+open(solo)
+close(solo)
+os.remove(DocSettings:findSidecarFile(solo))
+API.scanStorage()
+API.checkAttachmentStatus("SOLO")
+edit(function(a) table.insert(a, highlight("after a reset")) end, solo)
+e = sync()
+check("looking at a paper that was reset does not delete its highlights from Zotero", onServer("RESETONE") == 1, e)
+
+-- The PDF got a second page in Zotero, with a highlight on it
+server.put("SOLO", server.items.SOLO.data)
+fromComputer("PAGETWO", "SOLO")
+server.items.PAGETWO.data.annotationPosition = '{"pageIndex":1,"rects":[[10,10,20,20]]}'
+sync()
+open(solo)
+close(solo)
+local https = package.loaded["ssl.https"]
+local request = https.request
+https.request = function(req)
+    if not req.url:find("/file$") then return request(req) end
+    writePdf(dir .. "/two-pages.pdf", 2)
+    req.sink(io.open(dir .. "/two-pages.pdf"):read("*a"))
+    req.sink(nil)
+    return 1, 200, {}
+end
+local _, download_error = API.downloadAttachment(API.getItem("SOLO"))
+https.request = request
+reader = open(solo)
+check("a highlight on a page that only the new file has appears after the download",
+    reader.document:getPageCount() == 2 and find(reader.annotation.annotations, "PAGETWO"), download_error)
+close(solo)
+
 local getPageDimensions = Annotations.getPageDimensions
 Annotations.getPageDimensions = function() error("broken page") end
 reader = open()
@@ -353,6 +432,8 @@ for _, file in ipairs({ dir .. "/storage-other.pdf", dir .. "/storage/PAPER/othe
         and reader.doc_settings:hasNot("highlight_write_into_pdf"))
     reader:onClose()
 end
+
+Annotations.getPageDimensions = fakePageDimensions
 
 local epub = dir .. "/storage/EBOOK/book.epub"
 os.execute("mkdir -p " .. dir .. "/storage/EBOOK && touch " .. epub)
