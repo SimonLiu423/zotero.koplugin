@@ -3,7 +3,7 @@
 ## Unreleased
 ### Fixed
 - A file that was renamed in Zotero is renamed on the device too, with its annotations, handwriting, and place in History and Collections
-- A failed download no longer damages the file that was already there
+- A failed download from Zotero storage no longer damages the file that was already there
 - Annotations are uploaded even if the library changed elsewhere since the last sync
 - Annotations made elsewhere are no longer deleted from Zotero when they were not shown on the device yet
 - More than 50 new annotations in one file are uploaded once each

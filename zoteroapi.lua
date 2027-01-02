@@ -15,6 +15,7 @@ local BookList = require("ui/widget/booklist")
 local ReadCollection = require("readcollection")
 local ReadHistory = require("readhistory")
 local util = require("util")
+local T = BaseUtil.template
 
 -- Functions expect config parameter, a lua table with the following keys:
 -- zotero_dir: Path to a directory where cache files will be stored
@@ -1480,8 +1481,11 @@ local function getOpenFile()
     return file and (BaseUtil.realpath(file) or file)
 end
 
+-- Compares the file itself, because the Kobo's storage ignores upper and lower case in names
 function API.isFileOpen(path)
-    return getOpenFile() == (BaseUtil.realpath(path) or path)
+    local open_file = getOpenFile()
+    local a, b = open_file and lfs.attributes(open_file), lfs.attributes(path)
+    return a and b and a.dev == b.dev and a.ino == b.ino or false
 end
 
 -- An open book overwrites its sidecar file when it closes, which would undo what sync wrote there.
@@ -1558,11 +1562,11 @@ function API.syncAllItems(progress_callback, resync)
     end
 
     API.setUserLibraryVersion(r)
-    API.moveRenamedAttachments()
+    local move_error = API.moveRenamedAttachments()
 
     local download_fails, failed_downloads
     download_fails, failed_downloads, open_book_error = API.batchDownload(callback)
-    err = err or open_book_error
+    err = err or open_book_error or move_error
     sync_stats.file_download_fails = download_fails or 0
     sync_stats.failed_downloads = failed_downloads or {}
 
@@ -1742,7 +1746,8 @@ end
 
 -- If an attachment was renamed in Zotero, give its file the new name too, with everything that belongs to it.
 -- The old name isn't stored, so this looks for the only other file of the same type in the attachment's folder.
--- Nothing is ever overwritten. Returns an error if the file could not be moved and may be in use under its old name.
+-- Nothing is ever overwritten. Returns an error if the file is still under its old name. Don't download it again then:
+-- the new copy would hide the highlights and handwriting of the old one.
 function API.moveRenamedAttachment(item)
     if item == nil or not item.data.filename then
         return nil
@@ -1751,15 +1756,15 @@ function API.moveRenamedAttachment(item)
     if lfs.attributes(dir, "mode") ~= "directory" or lfs.attributes(new_path) then
         return nil
     end
-    local suffix = util.getFileNameSuffix(new_path)
+    local new_name = item.data.filename
+    local suffix = util.getFileNameSuffix(new_name)
     local old_name
     for name in lfs.dir(dir) do
         -- Names with a leading dot are copies that macOS makes
-        if name:sub(1, 1) ~= "." and util.getFileNameSuffix(name) == suffix
+        if name:sub(1, 1) ~= "." and util.getFileNameSuffix(name):lower() == suffix:lower()
             and lfs.attributes(BaseUtil.joinPath(dir, name), "mode") == "file" then
             if old_name then
-                logger.warn("Zotero: Can't tell which file was renamed to " .. new_path)
-                return nil
+                return T(_("%1 was renamed in Zotero, but there are several files in %2. Please keep only the right one."), new_name, dir)
             end
             old_name = name
         end
@@ -1769,21 +1774,20 @@ function API.moveRenamedAttachment(item)
     end
     local old_path = BaseUtil.joinPath(dir, old_name)
     if API.isFileOpen(old_path) then
-        return _("This book was renamed in Zotero. Please close it first.")
+        return T(_("%1 was renamed in Zotero. Please close it first."), old_name)
     end
 
     -- KOReader can keep its sidecar folder next to the file, or in another place that depends on the full path.
     -- Moving the whole folder also brings what plugins keep there, like handwriting.
     local real_dir = BaseUtil.realpath(dir)
-    local real_old, real_new = BaseUtil.joinPath(real_dir, old_name), BaseUtil.joinPath(real_dir, item.data.filename)
+    local real_old, real_new = BaseUtil.joinPath(real_dir, old_name), BaseUtil.joinPath(real_dir, new_name)
     local sidecars = {}
-    for _, paths in ipairs({ { "doc", old_path, new_path }, { "dir", old_path, new_path }, { "dir", real_old, real_new } }) do
+    for _i, paths in ipairs({ { "doc", old_path, new_path }, { "dir", old_path, new_path }, { "dir", real_old, real_new } }) do
         local from = DocSettings:getSidecarDir(paths[2], paths[1])
         local to = DocSettings:getSidecarDir(paths[3], paths[1])
-        if lfs.attributes(from, "mode") == "directory" then
+        if from ~= to and lfs.attributes(from, "mode") == "directory" then
             if lfs.attributes(to) then
-                logger.warn("Zotero: Not moving " .. old_path .. " because " .. to .. " already exists")
-                return nil
+                return T(_("%1 was renamed in Zotero, but %2 already exists. Please move one of them away."), old_name, to)
             end
             sidecars[from] = to
         end
@@ -1800,10 +1804,20 @@ function API.moveRenamedAttachment(item)
         moved[from] = to
     end
     if ok then
-        ReadHistory:updateItem(real_old, real_new)
         ok, e = os.rename(old_path, new_path)
-        if not ok then
-            ReadHistory:updateItem(real_new, real_old)
+    end
+    if ok and DocSettings.getSidecarFilename(old_name) ~= DocSettings.getSidecarFilename(new_name) then
+        -- .PDF became .pdf
+        for _, location in ipairs({ "doc", "dir" }) do
+            for _, path in ipairs({ new_path, real_new }) do
+                local sidecar = DocSettings:getSidecarDir(path, location) .. "/"
+                for _, backup in ipairs({ "", ".old" }) do
+                    local target = sidecar .. DocSettings.getSidecarFilename(new_name) .. backup
+                    if not lfs.attributes(target) then
+                        os.rename(sidecar .. DocSettings.getSidecarFilename(old_name) .. backup, target)
+                    end
+                end
+            end
         end
     end
     if not ok then
@@ -1811,23 +1825,25 @@ function API.moveRenamedAttachment(item)
             os.rename(to, from)
         end
         logger.err("Zotero: Could not move " .. old_path .. ": " .. tostring(e))
-        return _("Could not rename the file: ") .. tostring(e)
+        return T(_("Could not rename %1: %2"), old_name, tostring(e))
     end
-    -- Collections only accept files that exist
+    ReadHistory:updateItem(real_old, real_new)
     ReadCollection:updateItem(real_old, real_new)
     BookList.resetBookInfoCache(real_old)
     BookList.resetBookInfoCache(real_new)
     logger.info("Zotero: Moved " .. old_path .. " to " .. new_path)
 end
 
--- Do this for all attachments on this device
+-- Do this for all attachments on this device. Returns the last error.
 function API.moveRenamedAttachments()
+    local last_error
     local stmt = API.openDB():prepare(ZOTERO_GET_LOCAL_ATTACHMENT)
     local files, item_count = stmt:resultset()
     stmt:close()
     for i = 1, item_count or 0 do
-        API.moveRenamedAttachment(JSON.decode(files[2][i]))
+        last_error = API.moveRenamedAttachment(JSON.decode(files[2][i])) or last_error
     end
+    return last_error
 end
 
 function API.getItem(key)
@@ -2384,7 +2400,8 @@ function API.syncAnnotations(progress_callback)
             -- Check time of last modification
             local sidecarFile = DocSettings:findSidecarFile(file_path, no_legacy)
             local is_pdf = item_data.data and item_data.data.contentType == SUPPORTED_MEDIA_TYPES[1]
-            if sidecarFile and is_pdf then -- only can have local annotations if sidecar file exists...
+            -- A file that still has its old name has its sidecar there too, so one under the new name isn't its own
+            if sidecarFile and is_pdf and lfs.attributes(file_path) then -- only can have local annotations if sidecar file exists...
                 local file_ts = lfs.attributes(sidecarFile, "modification")
                 --print(file_ts, db_ts, file_ts > db_ts)
                 -- Compare to last sync recorded in db
